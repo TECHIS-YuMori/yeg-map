@@ -22,7 +22,9 @@ const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)');
 const state = {
   shops: [],            // 全店舗
   visible: [],          // 絞り込み後の店舗
-  markers: new Map(),   // id -> Leafletマーカー
+  markers: new Map(),   // id -> Leafletマーカー（同じ建物のお店は同じマーカー）
+  groups: [],           // 位置ごとのまとまり { key, items: [{ shop, no }], marker }
+  groupOf: new Map(),   // id -> そのお店のまとまり
   activeId: null,
   categories: [],       // ジャンルの一覧（データに出てくる順）
   filter: { keyword: '', categories: [], area: '' }   // categories：選んだジャンル（空ならすべて）
@@ -112,23 +114,118 @@ function updateLandmarkSize() {
 function renderMarkers() {
   markerLayer.clearLayers();
   state.markers.clear();
+  state.groups = groupByPlace(state.visible.map((shop, i) => ({ shop, no: i + 1 })));
+  state.groupOf = new Map();
 
-  state.visible.forEach((shop, i) => {
-    const marker = L.marker([shop.lat, shop.lng], {
-      icon: createPinIcon(i + 1, shop.id === state.activeId, genreColor(shop.category)),
-      title: shop.name,
-      alt: shop.name
+  state.groups.forEach(group => {
+    const first = group.items[0];
+    const isGroup = group.items.length > 1;
+    const marker = L.marker([first.shop.lat, first.shop.lng], {
+      icon: markerIcon(group),
+      title: isGroup ? `この建物のお店（${group.items.length}店）` : first.shop.name,
+      alt: isGroup ? `この建物のお店（${group.items.length}店）` : first.shop.name
     });
+    group.marker = marker;
 
-    marker.bindPopup(popupHtml(shop, i + 1), { closeButton: true, maxWidth: 260 });
-    marker.on('click', () => selectShop(shop.id, { from: 'map' }));
+    if (isGroup) {
+      // 同じ位置（同じ建物）のお店は1本のピンにまとめ、タップでその建物のお店の一覧を出す。
+      // 一覧から選ぶと、同じ吹き出しの中身がそのお店の情報に切り替わる。閉じたら一覧に戻す。
+      marker.bindPopup(groupPopupHtml(group), { closeButton: true, maxWidth: 280 });
+      marker.on('click', () => selectShop(first.shop.id, { from: 'map' }));
+      marker.on('popupclose', () => marker.setPopupContent(groupPopupHtml(group)));
+    } else {
+      marker.bindPopup(popupHtml(first.shop, first.no), { closeButton: true, maxWidth: 260 });
+      marker.on('click', () => selectShop(first.shop.id, { from: 'map' }));
+    }
 
     marker.addTo(markerLayer);
-    state.markers.set(shop.id, marker);
+    group.items.forEach(item => {
+      state.markers.set(item.shop.id, marker);
+      state.groupOf.set(item.shop.id, group);
+    });
   });
 
   updatePopupPadding();
   fitToMarkers();
+}
+
+/* 緯度経度がほぼ同じ（約1m以内）お店をまとめる。番地が同じなら、ビル名や階が違っても同じ位置になる */
+function groupByPlace(items) {
+  const groups = new Map();
+  items.forEach(item => {
+    const key = `${item.shop.lat.toFixed(5)},${item.shop.lng.toFixed(5)}`;
+    if (!groups.has(key)) groups.set(key, { key, items: [] });
+    groups.get(key).items.push(item);
+  });
+  return [...groups.values()];
+}
+
+function markerIcon(group) {
+  const isActive = group.items.some(item => item.shop.id === state.activeId);
+  const first = group.items[0];
+  return group.items.length > 1
+    ? createGroupPinIcon(group.items.map(item => item.no), isActive, genreColor(first.shop.category))
+    : createPinIcon(first.no, isActive, genreColor(first.shop.category));
+}
+
+/* 建物ピン：建物の印＋番号を並べた札（3店以上は「3 +2」） */
+const BUILDING_ICON = `<svg class="gp-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+  <path fill="currentColor" d="M3 1.5h7v13H3zM11 6h3v8.5h-3z"/>
+  <path fill="var(--c, #e2582c)" d="M4.5 3h1.4v1.4H4.5zm2.6 0h1.4v1.4H7.1zM4.5 5.8h1.4v1.4H4.5zm2.6 0h1.4v1.4H7.1zM4.5 8.6h1.4V10H4.5zm2.6 0h1.4V10H7.1zM5.6 11.6h1.8v2.9H5.6zM12 7.5h1v1.2h-1zm0 2.6h1v1.2h-1z"/>
+</svg>`;
+
+function createGroupPinIcon(nos, isActive, color) {
+  const label = nos.length === 2 ? `${nos[0]}・${nos[1]}` : `${nos[0]} +${nos.length - 1}`;
+  return L.divIcon({
+    className: `group-pin${isActive ? ' is-active' : ''}`,
+    html: `<span class="gp" style="--c: ${color}"><span class="gp-face">${BUILDING_ICON}${label}</span></span>`,
+    iconSize: null,
+    popupAnchor: [0, -36]
+  });
+}
+
+/* 住所の末尾から階を読み取る（「2F」「5階」「B1F」「地下1階」など）。読み取れなければ空 */
+function floorOf(address) {
+  const s = String(address || '').normalize('NFKC');
+  const matches = [...s.matchAll(/(地下|B)?\s*(\d{1,2})\s*(?:F|階)/gi)];
+  if (!matches.length) return '';
+  const m = matches[matches.length - 1];
+  return `${m[1] ? 'B' : ''}${m[2]}F`;
+}
+
+function groupPopupHtml(group) {
+  const first = group.items[0].shop;
+  const rows = group.items.map(({ shop, no }) => {
+    const floor = floorOf(shop.address);
+    return `
+      <li><button type="button" class="popup-group-row js-pick" data-id="${esc(shop.id)}">
+        <span class="pg-no" style="--c: ${genreColor(shop.category)}">${no}</span>
+        <span class="pg-main">
+          <span class="pg-cat">${esc(shop.category)}</span>
+          <span class="pg-name">${esc(shop.name)}</span>
+        </span>
+        ${floor ? `<span class="pg-floor">${floor}</span>` : ''}
+      </button></li>`;
+  }).join('');
+
+  return `
+    <p class="popup-cat popup-cat-group">この建物のお店（${group.items.length}店）</p>
+    <ul class="popup-group">${rows}</ul>
+    <div class="popup-actions">
+      <a class="is-primary" href="${mapAppUrl({ name: '', address: first.address, lat: first.lat, lng: first.lng })}" target="_blank" rel="noopener">マップアプリで開く</a>
+    </div>`;
+}
+
+/* お店の吹き出しを開く。建物ピンにまとめたお店は、建物の吹き出しの中身をそのお店に切り替える */
+function openShopPopup(id) {
+  const marker = state.markers.get(id);
+  const group = state.groupOf && state.groupOf.get(id);
+  if (!marker) return;
+  if (group && group.items.length > 1) {
+    const item = group.items.find(it => it.shop.id === id);
+    marker.setPopupContent(popupHtml(item.shop, item.no, group));
+  }
+  marker.openPopup();
 }
 
 /* ピンはジャンルの色（絞り込みボタン・一覧の丸付き番号と同じ色） */
@@ -336,8 +433,9 @@ function cardHtml(shop, no) {
   </li>`;
 }
 
-function popupHtml(shop, no) {
+function popupHtml(shop, no, group) {
   const meta = [shop.area, shop.hours].filter(Boolean).join(' / ');
+  const others = group ? group.items.length - 1 : 0;
 
   return `
     ${shop.image ? `<img class="popup-img js-zoom" src="${esc(shop.image)}" alt="${esc(shop.name)}"
@@ -345,6 +443,7 @@ function popupHtml(shop, no) {
     <p class="popup-cat" style="--c: ${genreColor(shop.category)}">${no}. ${esc(shop.category)}</p>
     <p class="popup-name">${esc(shop.name)}</p>
     ${meta ? `<p class="popup-meta">${esc(meta)}</p>` : ''}
+    ${others > 0 ? `<button type="button" class="popup-group-link js-group" data-id="${esc(shop.id)}">同じ建物にもう${others}店 ›</button>` : ''}
     <div class="popup-actions">
       <button type="button" class="js-scroll" data-id="${esc(shop.id)}">詳しく見る</button>
       <a class="is-primary" href="${mapAppUrl(shop)}" target="_blank" rel="noopener">マップで開く</a>
@@ -356,7 +455,7 @@ function popupHtml(shop, no) {
    住所が無い場所は緯度経度でその地点にピンを立てる。（お店と目印の両方で使う） */
 function mapAppUrl(place) {
   const query = place.address
-    ? `${place.name} ${place.address}`
+    ? `${place.name} ${place.address}`.trim()
     : `${place.lat},${place.lng}`;
 
   return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
@@ -505,8 +604,7 @@ function selectShop(id, { from }) {
     // 一覧から選択 → 地図を動かしてポップアップを開く（スマホは地図が見えるようにシートを半分に）
     if (sheet.state === 'full') setSheet('half');
     panToVisible([shop.lat, shop.lng], Math.max(map.getZoom(), 17), { anchor: 0.8 });
-    const marker = state.markers.get(id);
-    if (marker) setTimeout(() => marker.openPopup(), 650);
+    setTimeout(() => openShopPopup(id), 650);
   } else {
     // 地図から選択 → スマホはシートを「最小」まで下げて、地図とポップアップを広く見せる。
     // 一覧は裏で該当カードまでスクロールしておき、「詳しく見る」でシートを全開にする。
@@ -537,13 +635,11 @@ function updateActiveStyles() {
     card.classList.toggle('is-active', card.dataset.id === state.activeId);
   });
 
-  state.visible.forEach((shop, i) => {
-    const marker = state.markers.get(shop.id);
-    if (!marker) return;
-
-    const isActive = shop.id === state.activeId;
-    marker.setIcon(createPinIcon(i + 1, isActive, genreColor(shop.category)));
-    marker.setZIndexOffset(isActive ? 1000 : 0);   // 選択中のピンを手前に
+  (state.groups || []).forEach(group => {
+    if (!group.marker) return;
+    const isActive = group.items.some(item => item.shop.id === state.activeId);
+    group.marker.setIcon(markerIcon(group));
+    group.marker.setZIndexOffset(isActive ? 1000 : 0);   // 選択中のピンを手前に
   });
 }
 
@@ -834,6 +930,24 @@ function bindEvents() {
 
     const card = e.target.closest('.shop-card');
     if (card) selectShop(card.dataset.id, { from: 'list' });
+  });
+
+  // 建物の吹き出し：一覧からお店を選ぶ → そのお店の情報に切り替え、一覧のカードも合わせる
+  document.getElementById('map').addEventListener('click', e => {
+    const pick = e.target.closest('.js-pick');
+    if (pick) {
+      state.activeId = pick.dataset.id;
+      updateActiveStyles();
+      openShopPopup(pick.dataset.id);
+      scrollToCard(pick.dataset.id);
+      return;
+    }
+    // お店の吹き出しの「同じ建物にもう◯店」 → 建物のお店の一覧に戻す
+    const back = e.target.closest('.js-group');
+    if (back) {
+      const group = state.groupOf.get(back.dataset.id);
+      if (group) group.marker.setPopupContent(groupPopupHtml(group));
+    }
   });
 
   // ポップアップ内の「詳しく見る」
