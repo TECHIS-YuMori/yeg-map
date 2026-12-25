@@ -35,7 +35,7 @@ const CONFIG = {
     address:   '住所',
     tel:       '連絡先',
     hours:     '営業時間',
-    category:  '主な業態',
+    category:  '業態',          // 見出しは「業態」（以前は「主な業態」。途中に含めば見つかる）
     image:     '店舗ロゴ',
     capacity:  '最大収容人数'
   },
@@ -336,8 +336,17 @@ function importResponses() {
 
   props.setProperty(CONFIG.LAST_IMPORT_KEY, String(maxTs));
 
+  // 回答シートで見つからなかった列（その項目は空欄のまま取り込まれる）
+  const missing = Object.keys(CONFIG.FORM_COLUMNS)
+    .filter(k => fc[k] < 0)
+    .map(k => `「${CONFIG.FORM_COLUMNS[k]}」`);
+
   ui.alert(
-    '取り込みが終わりました。\n\n'
+    (missing.length
+      ? `【注意】「${CONFIG.FORM_SHEET}」に ${missing.join('')} の列が見つからず、その項目は空欄で取り込みました。`
+        + '見出しの名前を確認してください。\n\n'
+      : '')
+    + '取り込みが終わりました。\n\n'
     + `・新しいお店：${newRows.length}件（「掲載」は未チェック）\n`
     + `・すでにあるお店への新しい回答：${notesForExisting.size}件（「確認メモ」を参照）\n`
     + (skipped ? `・前回までに取り込み済みの回答：${skipped}件（${formatTime(lastImported)} まで）\n` : '')
@@ -586,15 +595,17 @@ function readSheet(name) {
   };
 }
 
-/* 見出しから列番号（0始まり）を探す。完全一致を優先し、なければ先頭一致。見つからなければ -1。 */
+/* 見出しから列番号（0始まり）を探す。完全一致 → 先頭一致 → 途中に含む、の順。見つからなければ -1。
+   （「お店の主な業態」のように、質問文の前に言葉が付いても見つけられるように） */
 function findColumns(header, spec) {
-  const normalized = header.map(h => String(h).replace(/\s+/g, ''));
+  const normalized = header.map(h => String(h).normalize('NFKC').replace(/\s+/g, ''));
   const result = {};
 
   Object.keys(spec).forEach(key => {
-    const target = spec[key].replace(/\s+/g, '');
+    const target = spec[key].normalize('NFKC').replace(/\s+/g, '');
     let idx = normalized.indexOf(target);
     if (idx < 0) idx = normalized.findIndex(h => h.startsWith(target));
+    if (idx < 0) idx = normalized.findIndex(h => h.includes(target));
     result[key] = idx;
   });
 
@@ -643,30 +654,49 @@ function formatTime(ms) {
 }
 
 /* ---------------------------------------------------------
-   営業時間を hh:mm-hh:mm（24時間表記）にそろえる
-     「17時～0時」     → 17:00-00:00
-     「21:00〜翌3:00」  → 21:00-03:00
-     「18:00〜25:00」   → 18:00-01:00
-     「9：30〜20：00」  → 09:30-20:00
-   開始・終了の2つが読み取れなければ '' を返す（元の記入のまま残す）。
+   営業時間を hh:mm-hh:mm（24時間表記）にそろえる。昼と夜など複数あれば「 / 」でつなぐ
+     「17時～0時」                          → 17:00-00:00
+     「21:00〜翌3:00」                       → 21:00-03:00
+     「18:00〜25:00 (LO：24:15)」            → 18:00-01:00
+     「昼：11:00～14:30 • 夜：18:00～21:00」 → 11:00-14:30 / 18:00-21:00
+     「ランチ 11:30〜14:00（月〜金）／ディナー 17:00〜24:00」 → 11:30-14:00 / 17:00-00:00
+   ・かっこ内（L.O.、曜日、「日曜は23:00まで」などの補足）は時間として読まない
+   ・終わりの無い時間（「カフェ 13:00〜」など）は読まない
+   読み取れなければ '' を返す（元の記入のまま残す）。変換したときは元の記入が確認メモに残る。
    --------------------------------------------------------- */
 
-const HOURS_FORMAT = /^\d{2}:\d{2}-\d{2}:\d{2}$/;
+const HOURS_FORMAT = /^\d{2}:\d{2}-\d{2}:\d{2}( \/ \d{2}:\d{2}-\d{2}:\d{2})*$/;
+const HOURS_MAX_RANGES = 3;
 
 function normalizeHours(text) {
-  const s = String(text || '').normalize('NFKC');
-  const re = /(\d{1,2})\s*(?::\s*(\d{1,2})|時\s*(?:(\d{1,2})\s*分|(半))?)/g;
-  const times = [];
+  const s = String(text || '').normalize('NFKC')
+    .replace(/\([^)]*\)/g, ' ')    // かっこ内の補足を外す（NFKCで全角かっこも半角になる）
+    .replace(/[\[【][^\]】]*[\]】]/g, ' ');
+
+  const TIME = '(\\d{1,2})\\s*(?::\\s*(\\d{1,2})|時\\s*(?:(\\d{1,2})\\s*分|(半))?)';
+  const re = new RegExp(TIME + '\\s*(?:[~〜\\-–—ー]|から)\\s*(?:翌\\s*)?' + TIME, 'g');
+
+  const ranges = [];
   let m;
-  while ((m = re.exec(s)) !== null && times.length < 2) {
-    const h = Number(m[1]);
-    const min = m[2] !== undefined ? Number(m[2])
-              : m[3] !== undefined ? Number(m[3])
-              : m[4] ? 30 : 0;
-    if (h > 47 || min > 59) return '';
-    times.push(pad2(h % 24) + ':' + pad2(min));
+  while ((m = re.exec(s)) !== null) {
+    const start = toHHMM(m[1], m[2], m[3], m[4]);
+    const end = toHHMM(m[5], m[6], m[7], m[8]);
+    if (!start || !end) return '';
+    const range = start + '-' + end;
+    if (!ranges.includes(range)) ranges.push(range);
   }
-  return times.length === 2 ? times[0] + '-' + times[1] : '';
+  if (!ranges.length || ranges.length > HOURS_MAX_RANGES) return '';
+  return ranges.join(' / ');
+}
+
+/* 時・分（「時半」も可）を hh:mm に。25時 → 01:00 のように24時間以内へ直す */
+function toHHMM(h, colonMin, jiMin, half) {
+  const hour = Number(h);
+  const min = colonMin !== undefined ? Number(colonMin)
+            : jiMin !== undefined ? Number(jiMin)
+            : half ? 30 : 0;
+  if (hour > 47 || min > 59) return '';
+  return pad2(hour % 24) + ':' + pad2(min);
 }
 
 function pad2(n) {

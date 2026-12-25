@@ -434,7 +434,8 @@ function cardHtml(shop, no) {
 }
 
 function popupHtml(shop, no, group) {
-  const meta = [shop.area, shop.hours].filter(Boolean).join(' / ');
+  // 営業時間は昼・夜を「 / 」でつなぐことがあるので、エリアとの区切りは「・」にする
+  const meta = [shop.area, shop.hours].filter(Boolean).join('・');
   const others = group ? group.items.length - 1 : 0;
 
   return `
