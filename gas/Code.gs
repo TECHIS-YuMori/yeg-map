@@ -158,6 +158,7 @@ function onOpen() {
     .addItem('② 新しい回答を取り込む', 'importResponses')
     .addItem('③ MAPに反映（公開）', 'publishMap')
     .addSeparator()
+    .addItem('空欄を回答から埋める', 'fillBlanksFromResponses')
     .addItem('選択した行の位置を住所から取り直す', 'relocateSelectedRows')
     .addItem('MAPに公開される内容を確認', 'previewPublicData')
     .addToUi();
@@ -265,29 +266,16 @@ function importResponses() {
       return;
     }
 
-    // 新しいお店 → 行を作る（数字・記号は半角にそろえる。店名・氏名は原文のまま）
-    const address = cell(disp, fc.address).normalize('NFKC');
-    const rawHours = cell(disp, fc.hours);
-    const hours = normalizeHours(rawHours);
-    const notes = [];
+    // 新しいお店 → 行を作る
+    const v = formValues(disp, fc);
+    const address = v.values.address;
+    const notes = v.notes.slice();
 
     const out = new Array(width).fill('');
-    out[mc.owner]       = cell(disp, fc.owner);
+    FILLABLE_FIELDS.forEach(key => { out[mc[key]] = v.values[key]; });
     out[mc.name]        = name;
-    out[mc.address]     = address;
-    out[mc.tel]         = cell(disp, fc.tel).normalize('NFKC');
-    out[mc.hours]       = hours || rawHours;
-    out[mc.image]       = cell(disp, fc.image);
-    out[mc.capacity]    = cell(disp, fc.capacity).normalize('NFKC');
     out[mc.publish]     = false;
-    out[mc.category]    = cell(disp, fc.category);
     out[mc.respondedAt] = new Date(ts);
-
-    if (!hours && rawHours) {
-      notes.push('営業時間を hh:mm-hh:mm の形に直してください');
-    } else if (hours && hours !== rawHours) {
-      notes.push(`営業時間を自動変換（元の記入：${rawHours}）`);
-    }
 
     if (address) {
       const r = geocodeAddress(geocoder, address);
@@ -352,6 +340,125 @@ function importResponses() {
     + (skipped ? `・前回までに取り込み済みの回答：${skipped}件（${formatTime(lastImported)} まで）\n` : '')
     + `\n「${CONFIG.MAP_SHEET}」のお店：${known.size}件\n\n`
     + '表記を整えて「掲載」にチェックを入れたら、「③ MAPに反映」を押してください。'
+  );
+}
+
+/* 回答から取り込む項目（店名以外）。「空欄を回答から埋める」もこの項目が対象 */
+const FILLABLE_FIELDS = ['owner', 'address', 'tel', 'hours', 'image', 'capacity', 'category'];
+
+const FIELD_LABELS = {
+  owner: '氏名', address: '住所', tel: '連絡先', hours: '営業時間',
+  image: '店舗ロゴ', capacity: '収容人数', category: '業態'
+};
+
+/* 回答の1行を、MAP掲載シートに書く形にそろえる（数字・記号は半角に。店名・氏名は原文のまま）。
+   営業時間は hh:mm-hh:mm に変換し、変換したときは確認メモ用の文を notes に入れる。 */
+function formValues(disp, fc) {
+  const rawHours = cell(disp, fc.hours);
+  const hours = normalizeHours(rawHours);
+  const notes = [];
+  if (!hours && rawHours) {
+    notes.push('営業時間を hh:mm-hh:mm の形に直してください');
+  } else if (hours && hours !== rawHours) {
+    notes.push(`営業時間を自動変換（元の記入：${rawHours}）`);
+  }
+
+  return {
+    values: {
+      owner:    cell(disp, fc.owner),
+      address:  cell(disp, fc.address).normalize('NFKC'),
+      tel:      cell(disp, fc.tel).normalize('NFKC'),
+      hours:    hours || rawHours,
+      image:    cell(disp, fc.image),
+      capacity: cell(disp, fc.capacity).normalize('NFKC'),
+      category: cell(disp, fc.category)
+    },
+    notes: notes
+  };
+}
+
+/* ---------------------------------------------------------
+   MAP掲載シートの空欄を、同じ店名の一番新しい回答から埋める
+   ・空欄のセルだけを埋める。入っている値（運営が整えた内容）は変えない
+   ・掲載チェック・エリア・緯度経度・確認メモ以外の、回答から来る項目が対象
+   ・住所を埋めた行の位置は、「③ MAPに反映」で自動で入る
+   --------------------------------------------------------- */
+function fillBlanksFromResponses() {
+  const ui = SpreadsheetApp.getUi();
+
+  const form = readSheet(CONFIG.FORM_SHEET);
+  const fc = findColumns(form.header, CONFIG.FORM_COLUMNS);
+  if (fc.timestamp < 0 || fc.name < 0) {
+    ui.alert(`「${CONFIG.FORM_SHEET}」に「タイムスタンプ」「店舗名」の列が見つかりません。`);
+    return;
+  }
+
+  const mapSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.MAP_SHEET);
+  if (!mapSheet) {
+    ui.alert('先に「MAP管理 → ① MAP掲載シートを準備」を実行してください。');
+    return;
+  }
+  const map = readSheet(CONFIG.MAP_SHEET);
+  const mc = findColumns(map.header, CONFIG.MAP_COLUMNS);
+  if (Object.keys(mc).some(k => mc[k] < 0)) {
+    ui.alert('MAP掲載シートの列が足りません。「① MAP掲載シートを準備」を実行してください。');
+    return;
+  }
+
+  // 店名ごとに、一番新しい回答を選ぶ
+  const latest = new Map();
+  form.values.forEach((row, i) => {
+    const ts = toTime(row[fc.timestamp]);
+    const name = cell(form.display[i], fc.name);
+    if (!ts || !name) return;
+    const key = normalizeName(name);
+    if (!latest.has(key) || latest.get(key).ts < ts) latest.set(key, { ts: ts, disp: form.display[i] });
+  });
+
+  const last = lastDataRow(map.values, mc);   // シートの行番号
+  const filledRows = [];
+  const noResponse = [];
+  let filledCells = 0;
+
+  for (let i = 0; i < last - 1; i++) {
+    const disp = map.display[i];
+    const name = cell(disp, mc.name);
+    if (!name) continue;
+
+    const blanks = FILLABLE_FIELDS.filter(key => !cell(disp, mc[key]));
+    if (!blanks.length) continue;
+
+    const res = latest.get(normalizeName(name));
+    if (!res) {
+      noResponse.push(name);
+      continue;
+    }
+
+    const v = formValues(res.disp, fc);
+    const filled = blanks.filter(key => v.values[key]);
+    if (!filled.length) continue;
+
+    const rowNo = i + 2;
+    applyFormats(mapSheet, rowNo, mc, 1);   // 連絡先・営業時間を文字列扱いにしてから書く
+    filled.forEach(key => mapSheet.getRange(rowNo, mc[key] + 1).setValue(v.values[key]));
+
+    const notes = [`空欄を回答から補完：${filled.map(k => FIELD_LABELS[k]).join('・')}`];
+    if (filled.includes('hours')) notes.push(...v.notes);
+    if (filled.includes('address') && (cell(disp, mc.lat) === '' || cell(disp, mc.lng) === '')) {
+      notes.push('位置は「③ MAPに反映」で住所から入ります');
+    }
+    mapSheet.getRange(rowNo, mc.memo + 1).setValue(mergeMemo(cell(disp, mc.memo), notes));
+
+    filledRows.push(`・${name}：${filled.map(k => FIELD_LABELS[k]).join('・')}`);
+    filledCells += filled.length;
+  }
+
+  ui.alert(
+    (filledRows.length
+      ? `${filledRows.length}店・${filledCells}か所の空欄を、回答から埋めました。\n\n${filledRows.join('\n')}`
+      : '回答から埋められる空欄はありませんでした。')
+    + (noResponse.length ? `\n\n同じ店名の回答が見つからなかったお店（手で入力したお店など）：\n${noResponse.map(n => '・' + n).join('\n')}` : '')
+    + '\n\nサイトに出すには「③ MAPに反映」を押してください。'
   );
 }
 
